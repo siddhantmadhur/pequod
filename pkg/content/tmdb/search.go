@@ -3,12 +3,22 @@ package tmdb
 import (
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/siddhantmadhur/pequod/pkg/content"
 )
 
 func (t Client) SearchMovies(param content.SearchParam) (content.MovieSearchResponse, error) {
-	queries := []string{"query=" + url.QueryEscape(param.Query)}
+	if !t.IsEnabled() {
+		return content.MovieSearchResponse{}, nil
+	}
+
+	query := strings.TrimSpace(param.Query)
+	if query == "" {
+		return content.MovieSearchResponse{}, nil
+	}
+
+	queries := []string{"query=" + url.QueryEscape(query)}
 	if param.Year > 0 {
 		queries = append(queries, fmt.Sprintf("primary_release_year=%d", param.Year))
 	}
@@ -26,7 +36,16 @@ func (t Client) SearchMovies(param content.SearchParam) (content.MovieSearchResp
 }
 
 func (t Client) SearchShows(param content.SearchParam) (content.ShowSearchResponse, error) {
-	queries := []string{"query=" + url.QueryEscape(param.Query)}
+	if !t.IsEnabled() {
+		return content.ShowSearchResponse{}, nil
+	}
+
+	query := strings.TrimSpace(param.Query)
+	if query == "" {
+		return content.ShowSearchResponse{}, nil
+	}
+
+	queries := []string{"query=" + url.QueryEscape(query)}
 	if param.Year > 0 {
 		queries = append(queries, fmt.Sprintf("first_air_date_year=%d", param.Year))
 	}
