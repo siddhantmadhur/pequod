@@ -1,5 +1,46 @@
+# Pequod Media Server Configuration Example
+# Copy to $PEQUOD_DATA/config.toml (or /data/config.toml) and customize as needed.
+
 port = 8080
-secret_key = "your-secret-key"
+server_id = "" # Auto-generated 32-char lowercase hex UUID on first start if empty
+server_name = "Pequod"
+public_url = "https://media.example.com"
+jellyfin_base_path = "/jellyfin"
+registration_mode = "invite_only" # "invite_only" | "approval_required"
+scan_interval_minutes = 60
+secret_key = "replace-with-64-char-hex-secret"
 finished_wizard = false
 persistent_dir = "/data"
-cache_dir = "/cache"
+cache_dir = "/data/cache"
+
+[transcoding]
+hw_accel = "none" # "none" | "vaapi" | "nvenc" | "qsv" | "videotoolbox"
+hw_device = "/dev/dri/renderD128"
+default_preset = "veryfast"
+idle_timeout_minutes = 10
+
+[oauth.google]
+enabled = false
+client_id = ""
+client_secret = ""
+redirect_url = "" # Defaults to <public_url>/api/v1/auth/oauth/google/callback
+
+[oauth.github]
+enabled = false
+client_id = ""
+client_secret = ""
+redirect_url = "" # Defaults to <public_url>/api/v1/auth/oauth/github/callback
+
+[oauth.discord]
+enabled = false
+client_id = ""
+client_secret = ""
+redirect_url = "" # Defaults to <public_url>/api/v1/auth/oauth/discord/callback
+
+[oauth.oidc]
+enabled = false
+display_name = "OIDC"
+issuer_url = ""
+client_id = ""
+client_secret = ""
+redirect_url = "" # Defaults to <public_url>/api/v1/auth/oauth/oidc/callback
