@@ -168,6 +168,10 @@ web/                             Embedded Svelte 5 SPA (dist embedded via web/em
 
 Bug reports and feature requests are welcome via [GitHub Issues](../../issues) — templates are provided for both.
 
+## Security
+
+Please do not open public issues for security vulnerabilities. See [SECURITY.md](SECURITY.md) for how to report issues privately and our disclosure policy.
+
 ## License
 
 [GPL-3.0](LICENSE)
