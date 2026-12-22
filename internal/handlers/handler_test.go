@@ -451,21 +451,23 @@ func (m *mockLibraryService) ListCollections(ctx context.Context) ([]domain.Coll
 	return []domain.Collection{{ID: 1, Name: "Favorites"}}, nil
 }
 
-func (m *mockLibraryService) GetCollection(ctx context.Context, id int64) (*domain.Collection, []domain.MediaItem, error) {
+func (m *mockLibraryService) GetCollection(ctx context.Context, user *domain.User, id int64) (*domain.Collection, []domain.MediaItem, error) {
 	return &domain.Collection{ID: id, Name: "Favorites"}, []domain.MediaItem{{ID: 10, Title: "Dune"}}, nil
 }
 
-func (m *mockLibraryService) GetCollectionByUUID(ctx context.Context, colUUID string) (*domain.Collection, []domain.MediaItem, error) {
+func (m *mockLibraryService) GetCollectionByUUID(ctx context.Context, user *domain.User, colUUID string) (*domain.Collection, []domain.MediaItem, error) {
 	return nil, nil, nil
 }
 
-func (m *mockLibraryService) DeleteCollection(ctx context.Context, id int64) error { return nil }
-
-func (m *mockLibraryService) AddCollectionItems(ctx context.Context, id int64, itemIDs []int64) error {
+func (m *mockLibraryService) DeleteCollection(ctx context.Context, user *domain.User, id int64) error {
 	return nil
 }
 
-func (m *mockLibraryService) RemoveCollectionItems(ctx context.Context, id int64, itemIDs []int64) error {
+func (m *mockLibraryService) AddCollectionItems(ctx context.Context, user *domain.User, id int64, itemIDs []int64) error {
+	return nil
+}
+
+func (m *mockLibraryService) RemoveCollectionItems(ctx context.Context, user *domain.User, id int64, itemIDs []int64) error {
 	m.lastRemovedColIDs = itemIDs
 	return nil
 }
@@ -500,17 +502,27 @@ func (m *mockLibraryService) RemovePlaylistItems(ctx context.Context, user *doma
 }
 
 type mockMediaService struct {
-	lastTemplate      string
-	lastSubIndex      int
-	lastSubFormat     string
-	playbackErr       error
-	directPlayPath    string
-	streamFilePath    string
-	stoppedSessionID  string
+	lastTemplate       string
+	lastSubIndex       int
+	lastSubFormat      string
+	playbackErr        error
+	sessionAccessErr   error
+	stopSessionErr     error
+	directPlayPath     string
+	streamFilePath     string
+	stoppedSessionID   string
+	checkedSessionID   string
+	checkedMediaID     int64
 }
 
 func (m *mockMediaService) StartReaper(ctx context.Context) {}
 func (m *mockMediaService) StopAllSessions()               {}
+
+func (m *mockMediaService) CheckSessionAccess(sessionID string, user *domain.User, mediaID int64) error {
+	m.checkedSessionID = sessionID
+	m.checkedMediaID = mediaID
+	return m.sessionAccessErr
+}
 
 func (m *mockMediaService) GetPlaybackInfo(ctx context.Context, user *domain.User, req services.PlaybackRequest) (*domain.PlaybackInfoResponse, error) {
 	if m.playbackErr != nil {
@@ -546,6 +558,17 @@ func (m *mockMediaService) GetSubtitleContent(ctx context.Context, user *domain.
 }
 
 func (m *mockMediaService) StopSession(sessionID string) error {
+	if m.stopSessionErr != nil {
+		return m.stopSessionErr
+	}
+	m.stoppedSessionID = sessionID
+	return nil
+}
+
+func (m *mockMediaService) StopUserSession(sessionID string, user *domain.User) error {
+	if m.stopSessionErr != nil {
+		return m.stopSessionErr
+	}
 	m.stoppedSessionID = sessionID
 	return nil
 }
@@ -742,6 +765,22 @@ func TestRouter_UserMeAndAdmin(t *testing.T) {
 		t.Fatalf("expected 403 for non-admin, got %d", rec.Code)
 	}
 
+	// Admin lists users including library_ids
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/users", nil)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer admin-token")
+	rec = httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /admin/users, got %d %s", rec.Code, rec.Body.String())
+	}
+	var adminUsers []map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &adminUsers); err != nil || len(adminUsers) == 0 {
+		t.Fatalf("expected non-empty admin users list, got err=%v body=%s", err, rec.Body.String())
+	}
+	if adminUsers[0]["library_ids"] == nil {
+		t.Fatalf("expected library_ids in /api/v1/admin/users response, got %v", adminUsers[0])
+	}
+
 	// Admin creates user (defaults to RoleUser when role omitted)
 	cuBody, _ := json.Marshal(map[string]string{"username": "newbie", "password": "password123"})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/admin/users", bytes.NewReader(cuBody))
@@ -933,6 +972,9 @@ func TestRouter_StreamingSubtitlesImages(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 master.m3u8, got %d %s", rec.Code, rec.Body.String())
 	}
+	if mediaSvc.checkedSessionID != "sess1" || mediaSvc.checkedMediaID != 10 {
+		t.Fatalf("expected CheckSessionAccess(sess1, 10), got (%q, %d)", mediaSvc.checkedSessionID, mediaSvc.checkedMediaID)
+	}
 	if mediaSvc.lastTemplate != "/api/v1/media/10/streams/sess1/{segment}/stream.ts?token=user-token" {
 		t.Fatalf("unexpected template passed to GetMasterPlaylist: %q", mediaSvc.lastTemplate)
 	}
@@ -940,12 +982,46 @@ func TestRouter_StreamingSubtitlesImages(t *testing.T) {
 		t.Fatalf("expected segment URL with token in playlist, got:\n%s", rec.Body.String())
 	}
 
+	// Session access denied -> 403 on master.m3u8 and stream.ts
+	mediaSvc.sessionAccessErr = domain.ErrForbidden
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/media/10/streams/sess1/master.m3u8?token=user-token", nil)
+	rec = httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when CheckSessionAccess denies master.m3u8, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/media/10/streams/sess1/0/stream.ts?token=user-token", nil)
+	rec = httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when CheckSessionAccess denies stream.ts, got %d", rec.Code)
+	}
+	mediaSvc.sessionAccessErr = nil
+
 	// 3. GET /api/v1/media/:id/streams/:sessionId/0/stream.ts?token=...
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/media/10/streams/sess1/0/stream.ts?token=user-token", nil)
 	rec = httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Body.String() != "ts-segment-bytes" {
 		t.Fatalf("expected 200 ts segment, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// DELETE /api/v1/media/streams/:sessionId enforces StopUserSession
+	mediaSvc.stopSessionErr = domain.ErrForbidden
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/media/streams/sess1", nil)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer user-token")
+	rec = httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when StopUserSession denies stop, got %d", rec.Code)
+	}
+	mediaSvc.stopSessionErr = nil
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/media/streams/sess1", nil)
+	req.Header.Set(echo.HeaderAuthorization, "Bearer user-token")
+	rec = httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || mediaSvc.stoppedSessionID != "sess1" {
+		t.Fatalf("expected 204 and stoppedSessionID sess1, got %d %q", rec.Code, mediaSvc.stoppedSessionID)
 	}
 
 	// 4. GET /api/v1/media/:id/direct/:fileName with Range header -> 206 Partial Content

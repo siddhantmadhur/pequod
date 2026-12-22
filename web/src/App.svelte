@@ -21,7 +21,7 @@
   $: matched = matchRoute($route.path);
 
   $: if ($authBootstrapped) {
-    const publicRoutes = new Set(['wizard', 'login', 'register', 'oauth-callback']);
+    const publicRoutes = new Set(['wizard', 'login', 'register', 'oauth-callback', 'pending-approval']);
 
     if ($serverInfo && !$serverInfo.finished_wizard && matched.name !== 'wizard') {
       navigate('/wizard');

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -796,7 +798,7 @@ func mapMediaItemToDto(item domain.MediaItem, serverID string, user *domain.User
 		MediaStreams:      mediaStreams,
 		LocationType:      "FileSystem",
 		VideoType:         videoType,
-		Container:         item.Container,
+		Container:         resolveItemContainer(item),
 		HasSubtitles:      hasSubtitles,
 		CanDownload:       canDownload,
 		CanDelete:         false,
@@ -807,18 +809,42 @@ func mapMediaItemToDto(item domain.MediaItem, serverID string, user *domain.User
 	return dto
 }
 
+func resolveItemContainer(item domain.MediaItem) string {
+	if ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(item.FilePath)), "."); ext != "" {
+		switch ext {
+		case "matroska":
+			return "mkv"
+		case "m4v":
+			return "mp4"
+		default:
+			return ext
+		}
+	}
+	raw := strings.ToLower(strings.TrimSpace(item.Container))
+	if raw == "" {
+		return "mp4"
+	}
+	tokens := strings.Split(raw, ",")
+	for i := range tokens {
+		tokens[i] = strings.TrimSpace(tokens[i])
+	}
+	if slices.Contains(tokens, "mp4") {
+		return "mp4"
+	}
+	if slices.Contains(tokens, "matroska") || slices.Contains(tokens, "mkv") {
+		return "mkv"
+	}
+	for _, tok := range tokens {
+		if tok != "" {
+			return tok
+		}
+	}
+	return "mp4"
+}
+
 func buildMediaSourceInfo(item domain.MediaItem, user *domain.User, token string, playSessionID string) MediaSourceInfo {
 	itemUUID := domain.NormalizeUUID(item.UUID)
-	container := strings.ToLower(strings.TrimSpace(item.Container))
-	if idx := strings.IndexByte(container, ','); idx > 0 {
-		container = strings.TrimSpace(container[:idx])
-	}
-	if container == "matroska" {
-		container = "mkv"
-	}
-	if container == "" {
-		container = "mp4"
-	}
+	container := resolveItemContainer(item)
 
 	allowDirectPlay := user == nil || user.Permissions.AllowDirectPlay
 	allowTranscoding := user == nil || user.Permissions.AllowTranscoding

@@ -42,11 +42,11 @@ type LibraryService interface {
 
 	CreateCollection(ctx context.Context, user *domain.User, name, overview string, itemIDs []int64) (*domain.Collection, error)
 	ListCollections(ctx context.Context) ([]domain.Collection, error)
-	GetCollection(ctx context.Context, id int64) (*domain.Collection, []domain.MediaItem, error)
-	GetCollectionByUUID(ctx context.Context, colUUID string) (*domain.Collection, []domain.MediaItem, error)
-	DeleteCollection(ctx context.Context, id int64) error
-	AddCollectionItems(ctx context.Context, id int64, itemIDs []int64) error
-	RemoveCollectionItems(ctx context.Context, id int64, itemIDs []int64) error
+	GetCollection(ctx context.Context, user *domain.User, id int64) (*domain.Collection, []domain.MediaItem, error)
+	GetCollectionByUUID(ctx context.Context, user *domain.User, colUUID string) (*domain.Collection, []domain.MediaItem, error)
+	DeleteCollection(ctx context.Context, user *domain.User, id int64) error
+	AddCollectionItems(ctx context.Context, user *domain.User, id int64, itemIDs []int64) error
+	RemoveCollectionItems(ctx context.Context, user *domain.User, id int64, itemIDs []int64) error
 
 	CreatePlaylist(ctx context.Context, user *domain.User, name, mediaType string, itemIDs []int64) (*domain.Playlist, error)
 	ListPlaylists(ctx context.Context, user *domain.User) ([]domain.Playlist, error)
@@ -517,6 +517,52 @@ func (s *libraryService) SetFavorite(ctx context.Context, user *domain.User, ite
 	return s.stateRepo.Get(ctx, user.ID, itemID)
 }
 
+func (s *libraryService) validateItemsLibraryAccess(ctx context.Context, user *domain.User, itemIDs []int64) error {
+	if len(itemIDs) == 0 {
+		return nil
+	}
+	for _, itemID := range itemIDs {
+		item, err := s.itemRepo.GetByID(ctx, itemID)
+		if err != nil {
+			return err
+		}
+		if err := s.checkLibraryAccess(ctx, user, item.LibraryID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *libraryService) filterItemsByLibraryAccess(ctx context.Context, user *domain.User, items []domain.MediaItem) ([]domain.MediaItem, error) {
+	if user == nil || len(items) == 0 {
+		return items, nil
+	}
+	allowedIDs, enforceACL, err := s.resolveAllowedLibraryIDs(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	if !enforceACL {
+		return items, nil
+	}
+	filtered := make([]domain.MediaItem, 0, len(items))
+	for _, item := range items {
+		if slices.Contains(allowedIDs, item.LibraryID) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered, nil
+}
+
+func (s *libraryService) checkCollectionAccess(user *domain.User, col *domain.Collection) error {
+	if user == nil {
+		return domain.ErrUnauthorized
+	}
+	if col.CreatedBy != user.ID && !user.IsAdmin() {
+		return domain.ErrForbidden
+	}
+	return nil
+}
+
 func (s *libraryService) CreateCollection(ctx context.Context, user *domain.User, name, overview string, itemIDs []int64) (*domain.Collection, error) {
 	if user == nil {
 		return nil, domain.ErrUnauthorized
@@ -524,6 +570,9 @@ func (s *libraryService) CreateCollection(ctx context.Context, user *domain.User
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return nil, domain.ErrInvalidInput
+	}
+	if err := s.validateItemsLibraryAccess(ctx, user, itemIDs); err != nil {
+		return nil, err
 	}
 	col, err := s.collectionRepo.Create(ctx, &domain.Collection{
 		UUID:      domain.NewUUID(),
@@ -547,7 +596,7 @@ func (s *libraryService) ListCollections(ctx context.Context) ([]domain.Collecti
 	return s.collectionRepo.GetAll(ctx)
 }
 
-func (s *libraryService) GetCollection(ctx context.Context, id int64) (*domain.Collection, []domain.MediaItem, error) {
+func (s *libraryService) GetCollection(ctx context.Context, user *domain.User, id int64) (*domain.Collection, []domain.MediaItem, error) {
 	col, err := s.collectionRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, nil, err
@@ -556,10 +605,14 @@ func (s *libraryService) GetCollection(ctx context.Context, id int64) (*domain.C
 	if err != nil {
 		return nil, nil, err
 	}
+	items, err = s.filterItemsByLibraryAccess(ctx, user, items)
+	if err != nil {
+		return nil, nil, err
+	}
 	return col, items, nil
 }
 
-func (s *libraryService) GetCollectionByUUID(ctx context.Context, colUUID string) (*domain.Collection, []domain.MediaItem, error) {
+func (s *libraryService) GetCollectionByUUID(ctx context.Context, user *domain.User, colUUID string) (*domain.Collection, []domain.MediaItem, error) {
 	norm := domain.NormalizeUUID(colUUID)
 	if norm == "" {
 		return nil, nil, domain.ErrInvalidInput
@@ -572,25 +625,44 @@ func (s *libraryService) GetCollectionByUUID(ctx context.Context, colUUID string
 	if err != nil {
 		return nil, nil, err
 	}
+	items, err = s.filterItemsByLibraryAccess(ctx, user, items)
+	if err != nil {
+		return nil, nil, err
+	}
 	return col, items, nil
 }
 
-func (s *libraryService) DeleteCollection(ctx context.Context, id int64) error {
-	if _, err := s.collectionRepo.GetByID(ctx, id); err != nil {
+func (s *libraryService) DeleteCollection(ctx context.Context, user *domain.User, id int64) error {
+	col, err := s.collectionRepo.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := s.checkCollectionAccess(user, col); err != nil {
 		return err
 	}
 	return s.collectionRepo.Delete(ctx, id)
 }
 
-func (s *libraryService) AddCollectionItems(ctx context.Context, id int64, itemIDs []int64) error {
-	if _, err := s.collectionRepo.GetByID(ctx, id); err != nil {
+func (s *libraryService) AddCollectionItems(ctx context.Context, user *domain.User, id int64, itemIDs []int64) error {
+	col, err := s.collectionRepo.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := s.checkCollectionAccess(user, col); err != nil {
+		return err
+	}
+	if err := s.validateItemsLibraryAccess(ctx, user, itemIDs); err != nil {
 		return err
 	}
 	return s.collectionRepo.AddItems(ctx, id, itemIDs)
 }
 
-func (s *libraryService) RemoveCollectionItems(ctx context.Context, id int64, itemIDs []int64) error {
-	if _, err := s.collectionRepo.GetByID(ctx, id); err != nil {
+func (s *libraryService) RemoveCollectionItems(ctx context.Context, user *domain.User, id int64, itemIDs []int64) error {
+	col, err := s.collectionRepo.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := s.checkCollectionAccess(user, col); err != nil {
 		return err
 	}
 	return s.collectionRepo.RemoveItems(ctx, id, itemIDs)
@@ -603,6 +675,9 @@ func (s *libraryService) CreatePlaylist(ctx context.Context, user *domain.User, 
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return nil, domain.ErrInvalidInput
+	}
+	if err := s.validateItemsLibraryAccess(ctx, user, itemIDs); err != nil {
+		return nil, err
 	}
 	mt := strings.TrimSpace(mediaType)
 	if mt == "" {
@@ -655,6 +730,10 @@ func (s *libraryService) GetPlaylist(ctx context.Context, user *domain.User, id 
 	if err != nil {
 		return nil, nil, err
 	}
+	items, err = s.filterItemsByLibraryAccess(ctx, user, items)
+	if err != nil {
+		return nil, nil, err
+	}
 	return pl, items, nil
 }
 
@@ -671,6 +750,10 @@ func (s *libraryService) GetPlaylistByUUID(ctx context.Context, user *domain.Use
 		return nil, nil, err
 	}
 	items, err := s.playlistRepo.GetItems(ctx, pl.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err = s.filterItemsByLibraryAccess(ctx, user, items)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -694,6 +777,9 @@ func (s *libraryService) AddPlaylistItems(ctx context.Context, user *domain.User
 		return err
 	}
 	if err := s.checkPlaylistAccess(user, pl); err != nil {
+		return err
+	}
+	if err := s.validateItemsLibraryAccess(ctx, user, itemIDs); err != nil {
 		return err
 	}
 	return s.playlistRepo.AddItems(ctx, id, itemIDs)

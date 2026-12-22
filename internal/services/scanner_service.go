@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/siddhantmadhur/pequod/internal/domain"
@@ -55,6 +56,9 @@ type scannerService struct {
 	imageSvc       ImageService
 	activitySvc    ActivityService
 	metadataClient content.Client
+
+	scanMu   sync.Mutex
+	libLocks map[int64]*sync.Mutex
 }
 
 func NewScannerService(
@@ -77,7 +81,24 @@ func NewScannerService(
 		imageSvc:       imageSvc,
 		activitySvc:    activitySvc,
 		metadataClient: metadataClient,
+		libLocks:       make(map[int64]*sync.Mutex),
 	}
+}
+
+func (s *scannerService) lockLibrary(libraryID int64) func() {
+	s.scanMu.Lock()
+	if s.libLocks == nil {
+		s.libLocks = make(map[int64]*sync.Mutex)
+	}
+	mu, ok := s.libLocks[libraryID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.libLocks[libraryID] = mu
+	}
+	s.scanMu.Unlock()
+
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (s *scannerService) client() content.Client {
@@ -91,6 +112,9 @@ func (s *scannerService) ScanLibrary(ctx context.Context, lib *domain.MediaLibra
 	if lib == nil || strings.TrimSpace(lib.DevicePath) == "" {
 		return domain.ErrInvalidInput
 	}
+
+	unlock := s.lockLibrary(lib.ID)
+	defer unlock()
 
 	rootInfo, err := os.Stat(lib.DevicePath)
 	if err != nil {
@@ -145,6 +169,9 @@ func (s *scannerService) ScanPath(ctx context.Context, lib *domain.MediaLibrary,
 	if lib == nil || strings.TrimSpace(lib.DevicePath) == "" || strings.TrimSpace(path) == "" {
 		return domain.ErrInvalidInput
 	}
+
+	unlock := s.lockLibrary(lib.ID)
+	defer unlock()
 
 	info, err := os.Stat(path)
 	if err != nil {

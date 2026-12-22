@@ -89,8 +89,18 @@ func (h *MediaHandler) GetPlaybackInfo(c echo.Context) error {
 }
 
 func (h *MediaHandler) GetMasterPlaylist(c echo.Context) error {
+	mediaID, err := parseIDParam(c, "id")
+	if err != nil {
+		return HandleError(c, err)
+	}
 	id := c.Param("id")
-	sessionID := c.Param("sessionId")
+	sessionID := strings.TrimSpace(c.Param("sessionId"))
+	if sessionID == "" {
+		return HandleError(c, domain.ErrInvalidInput)
+	}
+	if err := h.mediaService.CheckSessionAccess(sessionID, middleware.CurrentUser(c), mediaID); err != nil {
+		return HandleError(c, err)
+	}
 
 	template := fmt.Sprintf("/api/v1/media/%s/streams/%s/{segment}/stream.ts", url.PathEscape(id), url.PathEscape(sessionID))
 	if token := strings.TrimSpace(c.QueryParam("token")); token != "" {
@@ -105,11 +115,22 @@ func (h *MediaHandler) GetMasterPlaylist(c echo.Context) error {
 }
 
 func (h *MediaHandler) GetStreamFile(c echo.Context) error {
-	sessionID := c.Param("sessionId")
+	mediaID, err := parseIDParam(c, "id")
+	if err != nil {
+		return HandleError(c, err)
+	}
+	sessionID := strings.TrimSpace(c.Param("sessionId"))
+	if sessionID == "" {
+		return HandleError(c, domain.ErrInvalidInput)
+	}
 	segmentStr := c.Param("segment")
 	segmentNo, err := strconv.ParseInt(segmentStr, 10, 64)
 	if err != nil || segmentNo < 0 {
 		return HandleError(c, domain.ErrInvalidInput)
+	}
+
+	if err := h.mediaService.CheckSessionAccess(sessionID, middleware.CurrentUser(c), mediaID); err != nil {
+		return HandleError(c, err)
 	}
 
 	filePath, err := h.mediaService.GetStreamFile(sessionID, segmentNo)
@@ -125,7 +146,7 @@ func (h *MediaHandler) StopSession(c echo.Context) error {
 	if sessionID == "" {
 		return HandleError(c, domain.ErrInvalidInput)
 	}
-	if err := h.mediaService.StopSession(sessionID); err != nil {
+	if err := h.mediaService.StopUserSession(sessionID, middleware.CurrentUser(c)); err != nil {
 		return HandleError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)

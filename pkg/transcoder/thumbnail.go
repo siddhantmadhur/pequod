@@ -38,12 +38,20 @@ func ExtractThumbnail(videoPath string, outputPath string, seekSeconds float64) 
 		return err
 	}
 
+	triedZero := false
 	if err := runThumbnailFFmpeg(videoPath, outputPath, seekSeconds); err != nil {
-		return err
+		if autoSeek && seekSeconds > 0 {
+			triedZero = true
+			if err2 := runThumbnailFFmpeg(videoPath, outputPath, 0); err2 != nil {
+				return err2
+			}
+		} else {
+			return err
+		}
 	}
 
 	if info, err := os.Stat(outputPath); err != nil || info.Size() == 0 {
-		if autoSeek && seekSeconds > 0 {
+		if autoSeek && seekSeconds > 0 && !triedZero {
 			if err2 := runThumbnailFFmpeg(videoPath, outputPath, 0); err2 != nil {
 				return err2
 			}
@@ -67,6 +75,7 @@ func runThumbnailFFmpeg(videoPath, outputPath string, seekSeconds float64) error
 		"-i", videoPath,
 		"-vframes", "1",
 		"-q:v", "2",
+		"-pix_fmt", "yuvj420p",
 		"-y", outputPath,
 	)
 	cmd.Stderr = &stderr

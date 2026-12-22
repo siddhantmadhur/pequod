@@ -117,7 +117,7 @@ func (c *Config) ApplyDefaults() {
 	if c.ScanIntervalMinutes <= 0 {
 		c.ScanIntervalMinutes = 60
 	}
-	if c.SecretKey == "" {
+	if strings.TrimSpace(c.SecretKey) == "" {
 		if secret, err := generateRandomSecret(); err == nil {
 			c.SecretKey = secret
 		}
@@ -189,9 +189,10 @@ func (c *Config) Read() error {
 		return err
 	}
 
-	missingServerID := c.ServerID == ""
+	missingServerID := strings.TrimSpace(c.ServerID) == ""
+	missingSecret := strings.TrimSpace(c.SecretKey) == ""
 	c.ApplyDefaults()
-	if missingServerID {
+	if missingServerID || missingSecret {
 		if err := c.Write(); err != nil {
 			return err
 		}

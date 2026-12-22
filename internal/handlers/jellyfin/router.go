@@ -37,7 +37,7 @@ func RegisterRoutes(g *echo.Group, deps HandlerDeps) {
 	itemsH := newItemsHandler(deps)
 	imgH := newImagesHandler(deps)
 	playH := newPlaybackHandler(deps)
-	udH := newUserDataHandler(deps)
+	udH := newUserDataHandler(deps, playH)
 	colH := newCollectionsHandler(deps)
 	wsH := newWebSocketHandler(deps)
 

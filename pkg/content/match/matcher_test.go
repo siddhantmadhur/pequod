@@ -52,6 +52,16 @@ func TestGrabbingShowData(t *testing.T) {
 			expectedSeason:  12,
 			expectedEpisode: 105,
 		},
+		{
+			path:            "Show S01/Show.S00E01.mkv",
+			expectedSeason:  0,
+			expectedEpisode: 1,
+		},
+		{
+			path:            "Show S01/Season 0/Show.E02.mkv",
+			expectedSeason:  0,
+			expectedEpisode: 2,
+		},
 	}
 
 	for _, tt := range tests {

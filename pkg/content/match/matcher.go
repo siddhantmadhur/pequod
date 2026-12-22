@@ -84,6 +84,7 @@ func stripMediaExtension(name string) string {
 
 func SeriesData(fullPath string) (content.Show, error) {
 	var show content.Show
+	var hasSeason, hasEpisode bool
 
 	segments := splitPathSegments(fullPath)
 	if len(segments) == 0 {
@@ -97,24 +98,28 @@ func SeriesData(fullPath string) (content.Show, error) {
 	for i := len(segments) - 1; i >= 0; i-- {
 		seg := segments[i]
 		if m := combinedSERegex.FindStringSubmatch(seg); len(m) == 3 {
-			if s, err := strconv.Atoi(m[1]); err == nil && show.SeasonNumber == 0 {
+			if s, err := strconv.Atoi(m[1]); err == nil && !hasSeason {
 				show.SeasonNumber = s
+				hasSeason = true
 			}
-			if e, err := strconv.Atoi(m[2]); err == nil && show.EpisodeNumber == 0 {
+			if e, err := strconv.Atoi(m[2]); err == nil && !hasEpisode {
 				show.EpisodeNumber = e
+				hasEpisode = true
 			}
-			if show.SeasonNumber != 0 && show.EpisodeNumber != 0 {
+			if hasSeason && hasEpisode {
 				return show, nil
 			}
 		}
 		if m := combinedXRegex.FindStringSubmatch(seg); len(m) == 3 {
-			if s, err := strconv.Atoi(m[1]); err == nil && show.SeasonNumber == 0 {
+			if s, err := strconv.Atoi(m[1]); err == nil && !hasSeason {
 				show.SeasonNumber = s
+				hasSeason = true
 			}
-			if e, err := strconv.Atoi(m[2]); err == nil && show.EpisodeNumber == 0 {
+			if e, err := strconv.Atoi(m[2]); err == nil && !hasEpisode {
 				show.EpisodeNumber = e
+				hasEpisode = true
 			}
-			if show.SeasonNumber != 0 && show.EpisodeNumber != 0 {
+			if hasSeason && hasEpisode {
 				return show, nil
 			}
 		}
@@ -123,28 +128,30 @@ func SeriesData(fullPath string) (content.Show, error) {
 	// Fall back to separate season / episode markers from innermost outward.
 	for i := len(segments) - 1; i >= 0; i-- {
 		seg := segments[i]
-		if show.EpisodeNumber == 0 {
+		if !hasEpisode {
 			if m := episodeOnlyRegex.FindStringSubmatch(seg); len(m) >= 2 {
 				epStr := firstNonEmpty(m[1:]...)
 				if e, err := strconv.Atoi(epStr); err == nil {
 					show.EpisodeNumber = e
+					hasEpisode = true
 				}
 			}
 		}
-		if show.SeasonNumber == 0 {
+		if !hasSeason {
 			if m := seasonOnlyRegex.FindStringSubmatch(seg); len(m) >= 2 {
 				sStr := firstNonEmpty(m[1:]...)
 				if s, err := strconv.Atoi(sStr); err == nil {
 					show.SeasonNumber = s
+					hasSeason = true
 				}
 			}
 		}
-		if show.SeasonNumber != 0 && show.EpisodeNumber != 0 {
+		if hasSeason && hasEpisode {
 			break
 		}
 	}
 
-	if show.SeasonNumber == 0 && show.EpisodeNumber == 0 {
+	if !hasSeason && !hasEpisode {
 		return show, errors.New("no season or episode information found in path")
 	}
 

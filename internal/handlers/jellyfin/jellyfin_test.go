@@ -702,6 +702,78 @@ func TestJellyfinPlaybackDirectHLSAndSubtitles(t *testing.T) {
 	if remaining := env.mediaSvc.GetAllSessions(); len(remaining) != 0 {
 		t.Fatalf("expected 0 sessions after stop, got %d", len(remaining))
 	}
+
+	// 7. EnableTranscoding=false enforcement (body and query)
+	rec = doReq(t, env.e, http.MethodPost, "/jellyfin/Items/"+movieUUID+"/PlaybackInfo", map[string]any{
+		"EnableDirectPlay":   false,
+		"EnableDirectStream": false,
+		"EnableTranscoding":  false,
+	}, h)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when EnableDirectPlay=false & EnableTranscoding=false, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(t, env.e, http.MethodPost, "/jellyfin/Items/"+movieUUID+"/PlaybackInfo?EnableDirectPlay=false&EnableDirectStream=false&EnableTranscoding=false", map[string]any{}, h)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when query EnableTranscoding=false, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(t, env.e, http.MethodPost, "/jellyfin/Items/"+movieUUID+"/PlaybackInfo", map[string]any{
+		"EnableTranscoding": false,
+	}, h)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when DirectPlay allowed & EnableTranscoding=false, got %d", rec.Code)
+	}
+	var noTxPB jellyfin.PlaybackInfoResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &noTxPB)
+	if noTxPB.MediaSources[0].SupportsTranscoding || noTxPB.MediaSources[0].TranscodingUrl != "" {
+		t.Fatalf("expected SupportsTranscoding=false & empty TranscodingUrl, got %+v", noTxPB.MediaSources[0])
+	}
+
+	// 8. Cross-user & cross-item HLS session isolation + ReportPlaybackStopped cleanup
+	rec = doReq(t, env.e, http.MethodGet, "/jellyfin/Videos/"+movieUUID+"/master.m3u8?PlaySessionId=aliased-ps-1", nil, h)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin master.m3u8 failed: %d", rec.Code)
+	}
+	sessions = env.mediaSvc.GetAllSessions()
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 session, got %d", len(sessions))
+	}
+	adminSessID := sessions[0].SessionID
+	userH := map[string]string{"X-Emby-Token": env.userToken}
+
+	// User B cannot hijack admin's session via master.m3u8, hls1 segment, or ActiveEncodings
+	rec = doReq(t, env.e, http.MethodGet, "/jellyfin/Videos/"+movieUUID+"/master.m3u8?PlaySessionId="+adminSessID, nil, userH)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-user master.m3u8, got %d", rec.Code)
+	}
+	rec = doReq(t, env.e, http.MethodGet, "/jellyfin/Videos/"+movieUUID+"/hls1/"+adminSessID+"/0.ts", nil, userH)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-user hls1 segment, got %d", rec.Code)
+	}
+	// Cross-item segment access must also fail even for the same user
+	rec = doReq(t, env.e, http.MethodGet, "/jellyfin/Videos/"+env.ep1.UUID+"/hls1/"+adminSessID+"/0.ts", nil, h)
+	if rec.Code != http.StatusForbidden && rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 403/404 for cross-item hls1 segment, got %d", rec.Code)
+	}
+	rec = doReq(t, env.e, http.MethodDelete, "/jellyfin/Videos/ActiveEncodings?PlaySessionId="+adminSessID, nil, userH)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-user DELETE ActiveEncodings, got %d", rec.Code)
+	}
+	if len(env.mediaSvc.GetAllSessions()) != 1 {
+		t.Fatal("admin session should still be active after unauthorized delete")
+	}
+
+	// ReportPlaybackStopped with aliased PlaySessionId stops the on-demand transcode session
+	rec = doReq(t, env.e, http.MethodPost, "/jellyfin/Sessions/Playing/Stopped", map[string]any{
+		"ItemId":        movieUUID,
+		"PlaySessionId": "aliased-ps-1",
+		"PositionTicks": int64(1000),
+	}, h)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("Stopped status = %d", rec.Code)
+	}
+	if remaining := env.mediaSvc.GetAllSessions(); len(remaining) != 0 {
+		t.Fatalf("expected 0 sessions after ReportPlaybackStopped with aliased PlaySessionId, got %d", len(remaining))
+	}
 }
 
 func TestJellyfinUserDataDisplayPrefsCollectionsAndWebSocket(t *testing.T) {
@@ -826,6 +898,11 @@ func TestJellyfinUserDataDisplayPrefsCollectionsAndWebSocket(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("RemoveCollectionItems status = %d", rec.Code)
 	}
+	// Non-admin/non-owner cannot mutate admin's collection
+	rec = doReq(t, env.e, http.MethodPost, "/jellyfin/Collections/"+colRes.Id+"/Items?Ids="+env.ep1.UUID, nil, map[string]string{"X-Emby-Token": env.userToken})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when non-owner mutates collection, got %d", rec.Code)
+	}
 
 	rec = doReq(t, env.e, http.MethodPost, "/jellyfin/Playlists?Name=WatchLater&Ids="+env.movie.UUID, nil, h)
 	if rec.Code != http.StatusOK {
@@ -880,5 +957,54 @@ func TestJellyfinUserDataDisplayPrefsCollectionsAndWebSocket(t *testing.T) {
 	}
 	if kaMsg["MessageType"] != "KeepAlive" {
 		t.Fatalf("expected KeepAlive reply, got %+v", kaMsg)
+	}
+
+	// 6. WebSocket closes cleanly with PolicyViolation when user token is revoked
+	if err := env.authSvc.RevokeAppPassword(context.Background(), env.admin.ID, env.adminAppID); err != nil {
+		t.Fatalf("RevokeAppPassword: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	for {
+		var msg map[string]any
+		readErr := conn.ReadJSON(&msg)
+		if readErr != nil {
+			if nerr, ok := readErr.(interface{ Timeout() bool }); ok && nerr.Timeout() {
+				t.Fatalf("WebSocket remained open past deadline after token revocation: %v", readErr)
+			}
+			break
+		}
+	}
+
+	// Also verify user disable disconnects an active WebSocket immediately on KeepAlive
+	srv2 := httptest.NewServer(env.e)
+	defer srv2.Close()
+	wsURL2 := "ws" + strings.TrimPrefix(srv2.URL, "http") + "/jellyfin/socket?api_key=" + env.userToken
+	conn2, resp2, err := websocket.DefaultDialer.Dial(wsURL2, nil)
+	if err != nil {
+		t.Fatalf("WebSocket 2 dial failed: %v", err)
+	}
+	if resp2 != nil && resp2.Body != nil {
+		_ = resp2.Body.Close()
+	}
+	defer conn2.Close()
+	_ = conn2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var init2 map[string]any
+	if err := conn2.ReadJSON(&init2); err != nil {
+		t.Fatalf("read initial ForceKeepAlive 2: %v", err)
+	}
+	disabled := true
+	if _, err := env.userSvc.UpdateUser(context.Background(), env.regularUser.ID, services.UpdateUserParams{IsDisabled: &disabled}); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	_ = conn2.WriteJSON(map[string]any{"MessageType": "KeepAlive"})
+	_ = conn2.SetReadDeadline(time.Now().Add(4 * time.Second))
+	for {
+		var msg map[string]any
+		if readErr := conn2.ReadJSON(&msg); readErr != nil {
+			if nerr, ok := readErr.(interface{ Timeout() bool }); ok && nerr.Timeout() {
+				t.Fatalf("WebSocket remained open past deadline after user disable: %v", readErr)
+			}
+			break
+		}
 	}
 }

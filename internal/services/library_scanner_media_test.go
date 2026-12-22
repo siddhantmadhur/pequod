@@ -1045,26 +1045,47 @@ func TestLibraryService_ACL_State_Collections_Playlists(t *testing.T) {
 		t.Fatalf("GetEpisodes failed: %+v err=%v", eps, err)
 	}
 
-	// Collections CRUD
-	col, err := libSvc.CreateCollection(ctx, admin, "Favorites", "Top picks", []int64{movA.ID})
+	// Collections CRUD + ACL enforcement
+	if _, err := libSvc.CreateCollection(ctx, restrictedUser, "Forbidden Col", "", []int64{epB1.ID}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden creating collection with forbidden item, got %v", err)
+	}
+	col, err := libSvc.CreateCollection(ctx, admin, "Favorites", "Top picks", []int64{movA.ID, epB1.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, colItems, err := libSvc.GetCollectionByUUID(ctx, col.UUID)
-	if err != nil || len(colItems) != 1 {
-		t.Fatalf("GetCollectionByUUID failed: %+v err=%v", colItems, err)
+	// Restricted user sees only movA in collection (epB1 filtered out)
+	_, colItemsRestricted, err := libSvc.GetCollection(ctx, restrictedUser, col.ID)
+	if err != nil || len(colItemsRestricted) != 1 || colItemsRestricted[0].ID != movA.ID {
+		t.Fatalf("expected restricted user to see only movA in collection, got %+v err=%v", colItemsRestricted, err)
 	}
-	if err := libSvc.RemoveCollectionItems(ctx, col.ID, []int64{movA.ID}); err != nil {
+	// Non-owner restricted user cannot modify/delete admin's collection
+	if err := libSvc.AddCollectionItems(ctx, restrictedUser, col.ID, []int64{movA.ID}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden adding items to someone else's collection, got %v", err)
+	}
+	if err := libSvc.DeleteCollection(ctx, restrictedUser, col.ID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden deleting someone else's collection, got %v", err)
+	}
+	_, colItems, err := libSvc.GetCollectionByUUID(ctx, admin, col.UUID)
+	if err != nil || len(colItems) != 2 {
+		t.Fatalf("GetCollectionByUUID failed for admin: %+v err=%v", colItems, err)
+	}
+	if err := libSvc.RemoveCollectionItems(ctx, admin, col.ID, []int64{movA.ID, epB1.ID}); err != nil {
 		t.Fatal(err)
 	}
-	if err := libSvc.DeleteCollection(ctx, col.ID); err != nil {
+	if err := libSvc.DeleteCollection(ctx, admin, col.ID); err != nil {
 		t.Fatal(err)
 	}
 
-	// Playlists CRUD + owner enforcement
+	// Playlists CRUD + owner & library ACL enforcement
+	if _, err := libSvc.CreatePlaylist(ctx, restrictedUser, "Forbidden PL", "video", []int64{epB1.ID}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden creating playlist with forbidden item, got %v", err)
+	}
 	pl, err := libSvc.CreatePlaylist(ctx, restrictedUser, "Watch Later", "video", []int64{movA.ID})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := libSvc.AddPlaylistItems(ctx, restrictedUser, pl.ID, []int64{epB1.ID}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden adding forbidden item to playlist, got %v", err)
 	}
 	if _, _, err := libSvc.GetPlaylist(ctx, otherUser, pl.ID); !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for otherUser playlist access, got %v", err)
@@ -1219,16 +1240,35 @@ func TestMediaService_Permissions_Subtitles_And_Reaper(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput for image-based subtitle, got %v", err)
 	}
 
-	// 6. Real Transcode session, Master playlist template, StreamFile, and Idle Reaping
+	// 6. Real Transcode session, CheckSessionAccess, StopUserSession, Master playlist template, StreamFile, and Idle Reaping
+	// Also verify negative PlaybackSeconds is clamped cleanly.
 	transInfo, err := mediaSvc.GetPlaybackInfo(ctx, admin, services.PlaybackRequest{
-		ItemID:     1,
-		PlayMethod: "Transcode",
-		Preset:     "ultrafast",
-		DeviceID:   "dev-1",
-		ClientName: "TestClient",
+		ItemID:          1,
+		PlayMethod:      "Transcode",
+		PlaybackSeconds: -10,
+		Preset:          "ultrafast",
+		DeviceID:        "dev-1",
+		ClientName:      "TestClient",
 	})
 	if err != nil || transInfo.PlayMethod != "Transcode" || transInfo.SessionID == "" {
 		t.Fatalf("Transcode GetPlaybackInfo failed: %+v err=%v", transInfo, err)
+	}
+
+	// CheckSessionAccess checks ownership and item binding
+	if err := mediaSvc.CheckSessionAccess("nonexistent", admin, 1); !errors.Is(err, domain.ErrSessionNotFound) {
+		t.Fatalf("expected ErrSessionNotFound, got %v", err)
+	}
+	if err := mediaSvc.CheckSessionAccess(transInfo.SessionID, restrictedUser, 1); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for non-owner user, got %v", err)
+	}
+	if err := mediaSvc.CheckSessionAccess(transInfo.SessionID, admin, 999); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for mismatched itemID, got %v", err)
+	}
+	if err := mediaSvc.CheckSessionAccess(transInfo.SessionID, admin, 1); err != nil {
+		t.Fatalf("expected CheckSessionAccess to succeed for owner/admin, got %v", err)
+	}
+	if err := mediaSvc.StopUserSession(transInfo.SessionID, restrictedUser); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for non-owner StopUserSession, got %v", err)
 	}
 
 	playlist, err := mediaSvc.GetMasterPlaylist(transInfo.SessionID, "/jellyfin/Videos/1/hls/{segment}/stream.ts?api_key=abc%20123")
@@ -1298,5 +1338,63 @@ func TestMediaService_Permissions_Subtitles_And_Reaper(t *testing.T) {
 	}
 	if err := mediaSvc.StopSession(transInfo2.SessionID); !errors.Is(err, domain.ErrSessionNotFound) {
 		t.Fatalf("expected ErrSessionNotFound, got %v", err)
+	}
+
+	// StopUserSession succeeds for owner
+	transInfo3, err := mediaSvc.GetPlaybackInfo(ctx, admin, services.PlaybackRequest{
+		ItemID:     1,
+		PlayMethod: "Remux",
+		DeviceID:   "dev-3",
+	})
+	if err != nil {
+		t.Fatalf("Remux GetPlaybackInfo failed: %v", err)
+	}
+	if err := mediaSvc.StopUserSession(transInfo3.SessionID, admin); err != nil {
+		t.Fatalf("StopUserSession failed for owner: %v", err)
+	}
+	if len(mediaSvc.GetAllSessions()) != 0 {
+		t.Fatalf("expected 0 sessions after StopUserSession")
+	}
+}
+
+func TestScannerService_ConcurrentSameLibrary_Serialized(t *testing.T) {
+	ctx := context.Background()
+	db := setupTestDB(t)
+
+	itemRepo := sqlite.NewMediaItemRepository(db)
+	streamRepo := sqlite.NewMediaStreamRepository(db)
+	artworkRepo := sqlite.NewArtworkRepository(db)
+	libRepo := sqlite.NewLibraryRepository(db)
+	admin := createTestUser(t, db, "concadmin", domain.RoleAdmin, domain.DefaultUserPermissions())
+
+	tvDir := t.TempDir()
+	epPath := filepath.Join(tvDir, "Show (2020)", "Season 01", "Show.S01E01.mkv")
+	createTestVideo(t, epPath, 2)
+
+	lib, err := libRepo.Create(ctx, &domain.MediaLibrary{
+		Name: "Concurrent TV", DevicePath: tvDir, MediaType: domain.LibraryTypeSeries, OwnerID: admin.ID, ScanEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	imgSvc := services.NewImageService(artworkRepo, t.TempDir())
+	scanner := services.NewScannerService(itemRepo, streamRepo, artworkRepo, libRepo, imgSvc, nil, nil)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := scanner.ScanLibrary(ctx, lib); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent ScanLibrary failed: %v", err)
 	}
 }

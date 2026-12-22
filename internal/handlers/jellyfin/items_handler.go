@@ -270,7 +270,7 @@ func (h *itemsHandler) GetItems(c echo.Context) error {
 
 		if lib, err := h.deps.LibraryService.GetLibraryByUUID(ctx, user, parentUUID); err == nil && lib != nil {
 			filter.LibraryID = &lib.ID
-		} else if col, colItems, colErr := h.deps.LibraryService.GetCollectionByUUID(ctx, parentUUID); colErr == nil && col != nil {
+		} else if col, colItems, colErr := h.deps.LibraryService.GetCollectionByUUID(ctx, user, parentUUID); colErr == nil && col != nil {
 			dtos := make([]BaseItemDto, 0, len(colItems))
 			for _, it := range colItems {
 				dtos = append(dtos, mapMediaItemToDto(it, serverID, user, token))
@@ -350,7 +350,7 @@ func (h *itemsHandler) GetItem(c echo.Context) error {
 	if lib, libErr := h.deps.LibraryService.GetLibraryByUUID(ctx, user, itemUUID); libErr == nil && lib != nil {
 		return c.JSON(http.StatusOK, mapLibraryToViewDto(*lib, serverID))
 	}
-	if col, _, colErr := h.deps.LibraryService.GetCollectionByUUID(ctx, itemUUID); colErr == nil && col != nil {
+	if col, _, colErr := h.deps.LibraryService.GetCollectionByUUID(ctx, user, itemUUID); colErr == nil && col != nil {
 		return c.JSON(http.StatusOK, mapCollectionToDto(*col, serverID))
 	}
 	if pl, _, plErr := h.deps.LibraryService.GetPlaylistByUUID(ctx, user, itemUUID); plErr == nil && pl != nil {

@@ -253,7 +253,11 @@ func (w *watcherService) eventLoop(ctx context.Context, fsWatcher *fsnotify.Watc
 			log.Printf("[WARN]: fsnotify watcher error: %v", err)
 
 		case <-ticker.C:
-			w.scanAllEnabled(ctx)
+			w.wg.Add(1)
+			go func() {
+				defer w.wg.Done()
+				w.scanAllEnabled(ctx)
+			}()
 		}
 	}
 }
@@ -272,6 +276,10 @@ func (w *watcherService) handleEvent(event fsnotify.Event) {
 		return
 	}
 
+	if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
+		w.evictWatchedPath(event.Name)
+	}
+
 	libID, ok := w.resolveLibraryID(event.Name)
 	if !ok {
 		return
@@ -284,6 +292,22 @@ func (w *watcherService) handleEvent(event fsnotify.Event) {
 	}
 
 	w.scheduleDebouncedScan(libID)
+}
+
+func (w *watcherService) evictWatchedPath(eventPath string) {
+	cleanPath := filepath.Clean(eventPath)
+	prefix := cleanPath + string(filepath.Separator)
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for p := range w.watchedPaths {
+		if p == cleanPath || strings.HasPrefix(p, prefix) {
+			if w.watcher != nil {
+				_ = w.watcher.Remove(p)
+			}
+			delete(w.watchedPaths, p)
+		}
+	}
 }
 
 func (w *watcherService) resolveLibraryID(eventPath string) (int64, bool) {

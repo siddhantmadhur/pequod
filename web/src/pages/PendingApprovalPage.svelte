@@ -41,9 +41,13 @@
   {/if}
 
   <div class="row">
-    <button type="button" class="primary" on:click={refreshStatus} disabled={checking}>
-      {checking ? 'Checking...' : 'Check Approval Status'}
-    </button>
-    <button type="button" on:click={signOut}>Sign Out</button>
+    {#if $currentUser}
+      <button type="button" class="primary" on:click={refreshStatus} disabled={checking}>
+        {checking ? 'Checking...' : 'Check Approval Status'}
+      </button>
+      <button type="button" on:click={signOut}>Sign Out</button>
+    {:else}
+      <a class="btn primary" href="#/login">Back to Login</a>
+    {/if}
   </div>
 </section>

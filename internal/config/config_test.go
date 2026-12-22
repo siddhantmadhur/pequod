@@ -184,6 +184,41 @@ registration_mode = "invalid_mode"
 	}
 }
 
+func TestReadAutoGeneratesAndPersistsSecretKeyWhenServerIDPresent(t *testing.T) {
+	tempDir := t.TempDir()
+	dataDir := filepath.Join(tempDir, "data")
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := `port = 8082
+server_id = "0123456789abcdef0123456789abcdef"
+server_name = "Custom"
+`
+	if err := os.WriteFile(filepath.Join(dataDir, "config.toml"), []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg config.Config
+	cfg.PersistentDir = dataDir
+	if err := cfg.Read(); err != nil {
+		t.Fatalf("unexpected read error: %v", err)
+	}
+
+	if len(cfg.SecretKey) != 64 {
+		t.Fatalf("expected generated 64-char hex SecretKey, got %d chars", len(cfg.SecretKey))
+	}
+
+	var reloaded config.Config
+	reloaded.PersistentDir = dataDir
+	if err := reloaded.Read(); err != nil {
+		t.Fatalf("unexpected reload error: %v", err)
+	}
+	if reloaded.SecretKey != cfg.SecretKey {
+		t.Fatalf("expected SecretKey to persist across reloads: got %q, want %q", reloaded.SecretKey, cfg.SecretKey)
+	}
+}
+
 func TestNormalizeJellyfinBasePath(t *testing.T) {
 	tests := []struct {
 		in   string
