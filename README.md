@@ -1,116 +1,168 @@
-# Ocelot Media Server
+# Pequod Media Server
 
-A free, open-source, self-hosted media server built from the ground up in Go — designed to be fast, beautiful, and extensible.
+A free, open-source, self-hosted media server built from the ground up in Go — fast, self-contained, and compatible with existing Jellyfin clients.
 
-> **Status:** Early development. See the [roadmap](#roadmap) below for current progress.
+## Why Pequod?
 
-## Why Ocelot?
-
-Ocelot aims to be a modern alternative to Plex and Jellyfin, built without legacy tech debt. The goal is full feature parity with existing solutions while prioritizing a polished user experience and a clean, performant backend written entirely in Go.
+Pequod is a modern alternative to legacy media servers, combining a clean Go 1.26 backend, an embedded Svelte web UI, hardware-accelerated transcoding, Plex-style OAuth2/OIDC & invite onboarding, and a built-in Jellyfin 10.10+ compatibility API in a single binary.
 
 ## Features
 
-- **Adaptive HLS Streaming** — On-the-fly transcoding via ffmpeg with dynamic seeking, segment tracking, and session management
-- **Direct Play** — Serve original files without re-encoding when the client supports the format
-- **Library Management** — Register directories, scan for media (movies & TV series), and organize content hierarchically
-- **Metadata Matching** — Automatic metadata, episode info, and poster retrieval from [TMDB](https://www.themoviedb.org/)
-- **Authentication** — JWT access/refresh token pairs with bcrypt password hashing and per-device session tracking
-- **Setup Wizard** — Guided first-run flow for admin account creation and server configuration
-- **Docker Support** — Single-image deployment
+- **Movies, TV Series, Collections & Playlists** — Supports both folder-based and loose single-file movie layouts plus full `Series → Season → Episode` hierarchies, collections, and user playlists.
+- **Smart Playback & Adaptive HLS Transcoding** — Automatic Direct Play, Remux (stream copy), or Adaptive HLS transcoding via `ffmpeg` with resolution/bitrate scaling, audio track selection, and automatic idle session reaping.
+- **Hardware Transcoding** — Configurable `vaapi`, `nvenc`, `qsv`, and `videotoolbox` acceleration with automatic software `libx264` fallback.
+- **Subtitles** — External sidecar discovery (`.srt`, `.vtt`, `.ass`, `.ssa` with `.forced`, `.sdh`, `.default` tags), embedded subtitle extraction/conversion (`vtt`, `srt`, `ass`), and burn-in fallback for image-based subtitles (PGS/VobSub).
+- **Rich Metadata & Local Image Caching** — Automatic [TMDB](https://www.themoviedb.org/) matching (graceful no-op if `TMDB_READ_TOKEN` is unset), local artwork indexing (`poster.*`, `backdrop.*`, `logo.*`, etc.), `ffmpeg` frame-thumbnail fallback, and on-demand resized image serving with ETags.
+- **Live Directory Watching** — Recursive `fsnotify` filesystem watcher with debouncing, deleted-file/empty-container pruning, periodic fallback scans, and manual scan triggers.
+- **Watch Progress & Discovery** — Resume positions, played/unplayed toggles, favorites, Continue Watching, Next Up, Recently Added, and cross-library search.
+- **Plex-Style Onboarding & Access Control** — Local auth + Google, GitHub, Discord, and Generic OIDC; `invite_only` (default) or `approval_required` registration modes; granular user permissions (`allow_direct_play`, `allow_transcoding`, `allow_download`, `max_bitrate`) and per-user library ACLs.
+- **Jellyfin 10.10+ API Compatibility (`/jellyfin`)** — Headless REST + WebSocket (`/jellyfin/socket`) compatibility layer secured by **strict, revocable Jellyfin App Passwords** (primary Pequod passwords are never accepted on `/jellyfin`).
+- **Activity Logs & Playback Analytics** — Audit logging, per-user watch history, aggregated playback statistics, and live transcoding session monitoring.
+- **Embedded Web UI** — Lightweight Svelte SPA embedded directly into the Go binary via `embed.FS`.
 
 ## Tech Stack
 
 | Layer | Technology |
 |---|---|
-| Language | Go 1.22 |
-| HTTP | [Echo](https://github.com/labstack/echo) |
-| Database | SQLite ([go-sqlite3](https://github.com/mattn/go-sqlite3)) |
+| Language | Go 1.26 |
+| HTTP & WebSocket | [Echo v4](https://github.com/labstack/echo) + [gorilla/websocket](https://github.com/gorilla/websocket) |
+| Database | SQLite ([go-sqlite3](https://github.com/mattn/go-sqlite3), WAL mode, 18-table schema) |
 | Query Gen | [sqlc](https://sqlc.dev/) |
-| Auth | JWT ([golang-jwt](https://github.com/golang-jwt/jwt)) + bcrypt |
-| Transcoding | ffmpeg / ffprobe (HLS) |
+| Auth & OAuth2 | JWT ([golang-jwt](https://github.com/golang-jwt/jwt)) + bcrypt + `golang.org/x/oauth2` |
+| Transcoding & Imaging | `ffmpeg` / `ffprobe` + `golang.org/x/image` |
+| File Watching | [fsnotify](https://github.com/fsnotify/fsnotify) |
 | Config | TOML ([BurntSushi/toml](https://github.com/BurntSushi/toml)) |
 | Metadata | [TMDB API v3](https://developer.themoviedb.org/docs) |
+| Web UI | Svelte 5 + Vite + `hls.js` |
 
 ## Getting Started
 
 ### Prerequisites
 
-- Go 1.22+
-- C compiler (required by go-sqlite3 CGO bindings)
-- ffmpeg & ffprobe
-- A [TMDB Read Access Token](https://developer.themoviedb.org/docs/getting-started)
+- Go 1.26+ with CGO enabled (C compiler required by `go-sqlite3`)
+- Node.js 22+ & npm (for building the embedded `web/` UI)
+- `ffmpeg` & `ffprobe` on `PATH`
+- Optional: `sqlc` (`v1.31+`) for regenerating SQLite queries
+- Optional: A [TMDB Read Access Token](https://developer.themoviedb.org/docs/getting-started) for online metadata & artwork
 
-### Configuration
+### Environment Variables
 
-On first run, Ocelot generates a `config.toml` with sensible defaults (port `8080`, auto-generated JWT secret key). The persistent data directory can be set via environment variable:
+| Variable | Default | Description |
+|---|---|---|
+| `PEQUOD_DATA` | `/data` | Persistent directory for `config.toml`, `storage.db`, and default `cache/` (falls back to `PERSISTENT_DATA` if set) |
+| `CACHE_DIR` | `<PEQUOD_DATA>/cache` | Override directory for cached images and HLS transcode segments |
+| `TMDB_READ_TOKEN` | `""` | TMDB API v3 Read Access Token (scanning still works locally without it) |
+| `PEQUOD_VERSION` | `0.2.0` | Reported server version |
+
+### Configuration (`config.toml`)
+
+On first run, Pequod creates `$PEQUOD_DATA/config.toml` with generated `server_id` and `secret_key` values. See [`configs/config.example.toml`](configs/config.example.toml) for all options:
+
+- **Server**: `port` (`8080`), `server_name` (`"Pequod"`), `public_url`, `jellyfin_base_path` (`"/jellyfin"`), `registration_mode` (`"invite_only"` or `"approval_required"`), `scan_interval_minutes` (`60`).
+- **Hardware Transcoding (`[transcoding]`)**:
+  ```toml
+  [transcoding]
+  hw_accel = "none" # "none" | "vaapi" | "nvenc" | "qsv" | "videotoolbox"
+  hw_device = "/dev/dri/renderD128"
+  default_preset = "veryfast"
+  idle_timeout_minutes = 10
+  ```
+  If hardware initialization fails, Pequod automatically falls back to software `libx264`.
+- **OAuth2 / OIDC (`[oauth.google]`, `[oauth.github]`, `[oauth.discord]`, `[oauth.oidc]`)**:
+  Enable any provider with `enabled = true`, `client_id`, `client_secret`, and optional `redirect_url` (defaults to `<public_url>/api/v1/auth/oauth/<provider>/callback`). Generic OIDC also uses `issuer_url` (discovered via `/.well-known/openid-configuration`) and `display_name`.
+
+### Build & Run Locally
 
 ```sh
-export PERSISTENT_DATA=/path/to/data    # defaults to /data
-export TMDB_READ_TOKEN=your_token       # required for metadata
+# Optional: regenerate sqlc database code
+make sqlc
+
+# Build Svelte SPA (web/dist) and Go binary (./pequod)
+make build
+
+# Run the server
+PEQUOD_DATA=./data ./pequod
 ```
 
-### Run Locally
+Or run the test suite:
 
 ```sh
-go build -o ocelot ./cmd/server
-./ocelot
+make test
 ```
 
 ### Run with Docker
 
+The multi-stage [`Dockerfile`](Dockerfile) builds the Svelte frontend (`node:22-alpine`), compiles the CGO Go binary (`golang:1.26-bookworm`), and packages a slim runtime image (`debian:bookworm-slim`) with `ffmpeg` and `ca-certificates`:
+
 ```sh
-docker build -t ocelot .
-docker run -e PERSISTENT_DATA=/data -e TMDB_READ_TOKEN=your_token -p 8080:8080 ocelot
+docker build -t pequod .
+docker run -d \
+  --name pequod \
+  -p 8080:8080 \
+  -v /path/to/pequod-data:/data \
+  -v /path/to/media:/media:ro \
+  -e PEQUOD_DATA=/data \
+  -e TMDB_READ_TOKEN=your_token \
+  pequod
 ```
 
-> **Note:** The container requires ffmpeg and ffprobe installed for transcoding. Ensure the base image or a custom image includes them.
+Open `http://localhost:8080/` to complete the first-run setup wizard, create your admin account, and add your media libraries.
 
-On first launch, navigate to the setup wizard to create your admin account.
+## Jellyfin Compatibility & App Passwords
 
-## API Overview
+Pequod exposes a Jellyfin 10.10+ compatible API under `jellyfin_base_path` (default `/jellyfin`), including WebSocket keepalive at `/jellyfin/socket`.
 
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/wizard/get-first-user` | Check first-run setup status |
-| `GET` | `/server/information` | Server info (hostname, OS, version) |
-| `GET` | `/server/information/folders` | Browse filesystem for library setup |
-| `POST` | `/auth/create/user` | Create a user account |
-| `POST` | `/auth/login` | Authenticate and receive token pair |
-| `POST` | `/auth/refresh` | Refresh an expired access token |
-| `GET` | `/auth/user` | Get current user profile |
-| `GET` | `/server/media/library` | List all libraries |
-| `POST` | `/server/media/library` | Add a new library (triggers scan) |
-| `GET` | `/media/library/:type/content` | Get content by library and media type |
-| `GET` | `/media/library/:id/children` | Get child items (e.g. episodes) |
-| `GET` | `/media/:id/playback/info` | Get playback info / start session |
-| `GET` | `/media/:id/streams/:session/master.m3u8` | HLS master playlist |
-| `GET` | `/media/:id/streams/:session/:segment/stream.ts` | HLS segment |
-| `GET` | `/media/:id/direct/:fileName` | Direct file playback |
+1. Sign in to the Pequod web UI and open **Account → Jellyfin App Passwords**.
+2. Create a named app password (either auto-generated or custom) and copy it once.
+3. Point your Jellyfin client (Jellyfin Web, Swiftfin, Findroid, Jellyfin Media Player, etc.) to `http://<host>:8080/jellyfin` and sign in with your Pequod username and the **App Password**.
 
-Authenticated endpoints require a valid `Bearer` token in the `Authorization` header.
+> **Security Note:** Primary Pequod account passwords are never accepted by `/jellyfin/Users/AuthenticateByName`. Revoking an app password immediately invalidates all Jellyfin sessions issued under it.
+
+## Native API Overview (`/api/v1`)
+
+| Group | Key Endpoints |
+|---|---|
+| **Wizard & Server** | `GET /api/v1/server/info`, `GET /api/v1/server/folders`, `POST /api/v1/wizard/setup`, `POST /api/v1/wizard/finish` |
+| **Auth & OAuth** | `POST /api/v1/auth/login`, `POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/register`, `GET /api/v1/auth/invites/:token`, `GET /api/v1/auth/oauth/providers`, `GET /api/v1/auth/oauth/:provider/start`, `GET /api/v1/auth/oauth/:provider/callback` |
+| **Current User** | `GET/PATCH /api/v1/users/me`, `POST /api/v1/users/me/password`, `GET/DELETE /api/v1/users/me/oauth/:provider`, `GET/POST/DELETE /api/v1/users/me/jellyfin-passwords`, `GET/DELETE /api/v1/users/me/sessions`, `GET /api/v1/users/me/history` |
+| **Admin** | `GET/POST/PATCH/DELETE /api/v1/admin/users`, `PUT /api/v1/admin/users/:id/libraries`, `POST /api/v1/admin/users/:id/approve`, `GET/POST/DELETE /api/v1/admin/invites`, `GET /api/v1/admin/activity`, `GET /api/v1/admin/stats`, `GET/DELETE /api/v1/admin/streaming/sessions` |
+| **Libraries & Items** | `GET/POST/PATCH/DELETE /api/v1/libraries`, `POST /api/v1/libraries/:id/scan`, `GET /api/v1/items`, `GET /api/v1/items/:id`, `GET /api/v1/items/:id/children`, `GET /api/v1/items/continue-watching`, `GET /api/v1/items/next-up`, `GET /api/v1/items/latest`, `GET /api/v1/search` |
+| **User State & Lists** | `PUT /api/v1/items/:id/progress`, `POST/DELETE /api/v1/items/:id/played`, `POST/DELETE /api/v1/items/:id/favorite`, `GET/POST/DELETE /api/v1/collections`, `GET/POST/DELETE /api/v1/playlists` |
+| **Streaming & Media** | `POST /api/v1/media/:id/playback`, `GET /api/v1/media/:id/streams/:sessionId/master.m3u8`, `GET /api/v1/media/:id/streams/:sessionId/:segment/stream.ts`, `DELETE /api/v1/media/streams/:sessionId`, `GET /api/v1/media/:id/direct/:fileName`, `GET /api/v1/media/:id/subtitles/:streamSpec`, `GET /api/v1/media/:id/images/:type` |
+
+## Architecture
+
+```text
+cmd/server/main.go               Entrypoint, SQLite init, service DAG, signal-safe shutdown
+internal/config/                 TOML configuration, env resolution (PEQUOD_DATA), defaults
+internal/domain/                 Core domain models, 32-char hex UUIDs, typed errors
+internal/repository/sqlite/      18-table SQLite schema, sqlc queries, dynamic ItemFilter query builder
+internal/services/               Auth, OAuth2/OIDC, Users, Activity, Server, Image, Scanner, Watcher, Library, Media
+internal/middleware/             JWT Bearer/stream auth & Jellyfin MediaBrowser token middleware
+internal/handlers/               Native /api/v1/* Echo handlers
+internal/handlers/jellyfin/      Jellyfin 10.10+ REST & WebSocket compatibility handlers
+internal/server/                 Echo server wiring, CORS, /api/v1 + /jellyfin + embedded SPA fallback
+pkg/content/                     Filename parsers & TMDB v3 client
+pkg/transcoder/                  ffprobe, ffmpeg HLS/Remux/HW-accel, subtitle conversion, thumbnails
+web/                             Embedded Svelte 5 SPA (dist embedded via web/embed.go)
+```
 
 ## Roadmap
 
 - [x] JWT auth with access/refresh tokens & session tracking
-- [x] Admin user creation via setup wizard
-- [x] HLS transcoding with dynamic seeking & segment management
-- [x] Direct play support
-- [x] Library scanning (movies & TV series)
-- [x] Season/episode parsing and metadata matching via TMDB
-- [ ] Secondary users with granular permissions
-- [ ] Subtitle support
-- [ ] Thumbnail generation
-- [ ] Live directory change detection
-- [ ] Per-user library access control
-- [ ] Plugin & theming system
-- [ ] Activity logging & analytics
-
-## Planned Client
-
-
-A cross-platform client is planned using Electron + React (desktop/web) and React Native (mobile), targeting **iOS, Android, macOS, Windows, Linux, and WebOS**.
-As an alternative (while testing) the project should be able to be used via terminal commands like yt-dlp. More info on this coming. 
-
+- [x] OAuth2 / OIDC login & account linking (Google, GitHub, Discord, Generic OIDC)
+- [x] Invite-only & administrator approval onboarding modes
+- [x] Admin user creation via setup wizard & secondary users with granular permissions
+- [x] Per-user library access control (ACLs)
+- [x] Adaptive HLS transcoding, Direct Play, Remux & configurable HW acceleration with software fallback
+- [x] Library scanning (movies & `Series → Season → Episode` TV hierarchy) with pruning
+- [x] Live directory change detection (`fsnotify` recursive watcher + periodic fallback)
+- [x] TMDB metadata matching, local artwork indexing, disk image cache/resizing & video frame thumbnails
+- [x] Subtitle support (sidecar discovery, embedded extraction/conversion, PGS/VobSub burn-in)
+- [x] Watch progress/resume, favorites, Continue Watching, Next Up, Collections & Playlists
+- [x] Activity logging & playback analytics
+- [x] Jellyfin 10.10+ API + WebSocket compatibility with strict Jellyfin App Passwords
+- [x] Embedded Svelte web UI & multi-stage Docker packaging
 
 ## Contributing
 
@@ -119,7 +171,3 @@ Bug reports and feature requests are welcome via [GitHub Issues](../../issues) �
 ## License
 
 [GPL-3.0](LICENSE)
-
----
-
-Created by [Siddhant Madhur](https://github.com/siddhantmadhur) — development started April 29, 2024.
