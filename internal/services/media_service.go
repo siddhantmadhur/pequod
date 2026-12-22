@@ -43,7 +43,9 @@ type MediaService interface {
 	GetStreamFile(sessionID string, segmentNo int64) (string, error)
 	GetDirectPlayFilePath(ctx context.Context, user *domain.User, mediaID int64) (string, error)
 	GetSubtitleContent(ctx context.Context, user *domain.User, mediaID int64, streamIndex int, targetFormat string) ([]byte, string, error)
+	CheckSessionAccess(sessionID string, user *domain.User, itemID int64) error
 	StopSession(sessionID string) error
+	StopUserSession(sessionID string, user *domain.User) error
 	StopDeviceSessions(userID int64, deviceID string)
 	GetAllSessions() []domain.StreamingSessionInfo
 }
@@ -152,6 +154,23 @@ func (s *mediaService) StopAllSessions() {
 	}
 }
 
+func (s *mediaService) CheckSessionAccess(sessionID string, user *domain.User, itemID int64) error {
+	s.mu.RLock()
+	rec, exists := s.sessions[sessionID]
+	s.mu.RUnlock()
+
+	if !exists || rec == nil || rec.session == nil {
+		return domain.ErrSessionNotFound
+	}
+	if user != nil && !user.IsAdmin() && rec.userID != user.ID {
+		return domain.ErrForbidden
+	}
+	if itemID > 0 && rec.session.MediaID != itemID {
+		return domain.ErrForbidden
+	}
+	return nil
+}
+
 func (s *mediaService) StopSession(sessionID string) error {
 	s.mu.Lock()
 	rec, exists := s.sessions[sessionID]
@@ -163,6 +182,24 @@ func (s *mediaService) StopSession(sessionID string) error {
 	if !exists || rec == nil {
 		return domain.ErrSessionNotFound
 	}
+	s.finalizeRecord(rec)
+	return nil
+}
+
+func (s *mediaService) StopUserSession(sessionID string, user *domain.User) error {
+	s.mu.Lock()
+	rec, exists := s.sessions[sessionID]
+	if !exists || rec == nil {
+		s.mu.Unlock()
+		return domain.ErrSessionNotFound
+	}
+	if user == nil || (!user.IsAdmin() && rec.userID != user.ID) {
+		s.mu.Unlock()
+		return domain.ErrForbidden
+	}
+	delete(s.sessions, sessionID)
+	s.mu.Unlock()
+
 	s.finalizeRecord(rec)
 	return nil
 }
@@ -222,6 +259,10 @@ func (s *mediaService) checkItemAccess(ctx context.Context, user *domain.User, i
 }
 
 func (s *mediaService) GetPlaybackInfo(ctx context.Context, user *domain.User, req PlaybackRequest) (*domain.PlaybackInfoResponse, error) {
+	if req.PlaybackSeconds < 0 {
+		req.PlaybackSeconds = 0
+	}
+
 	item, err := s.itemRepo.GetByID(ctx, req.ItemID)
 	if err != nil {
 		return nil, err
@@ -431,26 +472,21 @@ func (s *mediaService) GetPlaybackInfo(ctx context.Context, user *domain.User, r
 		startedAt: now,
 	}
 
-	s.mu.Lock()
-	s.sessions[session.ID] = rec
-	s.mu.Unlock()
-
 	go session.Start()
 	if !session.WaitForSegment(req.PlaybackSeconds/2, 10*time.Second) {
-		s.mu.Lock()
-		delete(s.sessions, session.ID)
-		s.mu.Unlock()
 		_ = session.Destroy()
 		return nil, fmt.Errorf("timeout waiting for initial transcode segment")
 	}
 
 	if s.activitySvc != nil && user != nil {
 		if histID, histErr := s.activitySvc.StartPlayback(ctx, user.ID, item.ID, req.ClientName, req.DeviceName, playMethod); histErr == nil {
-			s.mu.Lock()
 			rec.historyID = histID
-			s.mu.Unlock()
 		}
 	}
+
+	s.mu.Lock()
+	s.sessions[session.ID] = rec
+	s.mu.Unlock()
 
 	return &domain.PlaybackInfoResponse{
 		SessionID:       session.ID,

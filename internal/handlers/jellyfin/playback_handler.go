@@ -17,33 +17,49 @@ import (
 	"github.com/siddhantmadhur/pequod/internal/services"
 )
 
+type sessionAliasEntry struct {
+	userID    int64
+	itemID    int64
+	sessionID string
+}
+
 type playbackHandler struct {
 	deps       HandlerDeps
 	mu         sync.RWMutex
-	sessionMap map[string]string // requested PlaySessionId -> MediaService sessionID
+	sessionMap map[string]sessionAliasEntry // requested PlaySessionId -> (userID, itemID, MediaService sessionID)
 }
 
 func newPlaybackHandler(deps HandlerDeps) *playbackHandler {
 	return &playbackHandler{
 		deps:       deps,
-		sessionMap: make(map[string]string),
+		sessionMap: make(map[string]sessionAliasEntry),
 	}
 }
 
-func (h *playbackHandler) resolveSessionID(requested string) string {
+func (h *playbackHandler) getAlias(requested string) (sessionAliasEntry, bool) {
+	if requested == "" {
+		return sessionAliasEntry{}, false
+	}
+	h.mu.RLock()
+	entry, ok := h.sessionMap[requested]
+	h.mu.RUnlock()
+	return entry, ok
+}
+
+func (h *playbackHandler) resolveAndDeleteUserAlias(userID, itemID int64, requested string) string {
 	if requested == "" {
 		return ""
 	}
-	h.mu.RLock()
-	mapped, ok := h.sessionMap[requested]
-	h.mu.RUnlock()
-	if ok && mapped != "" {
-		return mapped
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if entry, ok := h.sessionMap[requested]; ok && entry.userID == userID && (itemID == 0 || entry.itemID == itemID) {
+		delete(h.sessionMap, requested)
+		return entry.sessionID
 	}
 	return requested
 }
 
-func (h *playbackHandler) setSessionAlias(requested, actual string) {
+func (h *playbackHandler) setSessionAlias(userID, itemID int64, requested, actual string) {
 	if requested == "" || actual == "" || requested == actual {
 		return
 	}
@@ -53,24 +69,40 @@ func (h *playbackHandler) setSessionAlias(requested, actual string) {
 		for _, s := range h.deps.MediaService.GetAllSessions() {
 			active[s.SessionID] = struct{}{}
 		}
-		for k, v := range h.sessionMap {
-			if _, ok := active[v]; !ok {
+		for k, entry := range h.sessionMap {
+			if _, ok := active[entry.sessionID]; !ok {
 				delete(h.sessionMap, k)
 			}
 		}
 	}
-	h.sessionMap[requested] = actual
+	h.sessionMap[requested] = sessionAliasEntry{
+		userID:    userID,
+		itemID:    itemID,
+		sessionID: actual,
+	}
 	h.mu.Unlock()
 }
 
-func (h *playbackHandler) deleteSessionAlias(id string) {
-	if id == "" {
+func (h *playbackHandler) deleteSessionAlias(requested string) {
+	if requested == "" {
 		return
 	}
 	h.mu.Lock()
-	delete(h.sessionMap, id)
-	for k, v := range h.sessionMap {
-		if v == id {
+	delete(h.sessionMap, requested)
+	h.mu.Unlock()
+}
+
+func (h *playbackHandler) deleteUserAliasAndValue(userID int64, isAdmin bool, requested, actual string) {
+	if requested == "" && actual == "" {
+		return
+	}
+	h.mu.Lock()
+	for k, entry := range h.sessionMap {
+		if !isAdmin && entry.userID != userID {
+			continue
+		}
+		if (requested != "" && (k == requested || entry.sessionID == requested)) ||
+			(actual != "" && (k == actual || entry.sessionID == actual)) {
 			delete(h.sessionMap, k)
 		}
 	}
@@ -119,7 +151,6 @@ func (h *playbackHandler) GetPlaybackInfo(c echo.Context) error {
 	var body playbackInfoRequestBody
 	if c.Request().Method == http.MethodPost && c.Request().Body != nil {
 		if bindErr := c.Bind(&body); bindErr != nil && !errors.Is(bindErr, io.EOF) {
-			// Ignore empty body EOF; reject malformed JSON
 			if !strings.Contains(bindErr.Error(), "EOF") {
 				return jellyfinError(c, http.StatusBadRequest, "invalid playback info request body")
 			}
@@ -159,6 +190,16 @@ func (h *playbackHandler) GetPlaybackInfo(c echo.Context) error {
 		}
 	}
 
+	disableTranscoding := (body.EnableTranscoding != nil && !*body.EnableTranscoding) ||
+		(hasQueryParam(c, "EnableTranscoding") && !parseBoolQuery(c, "EnableTranscoding"))
+
+	reqUser := user
+	if disableTranscoding {
+		uCopy := *user
+		uCopy.Permissions.AllowTranscoding = false
+		reqUser = &uCopy
+	}
+
 	var supportedContainers, supportedVideo, supportedAudio []string
 	if body.DeviceProfile != nil {
 		for _, p := range body.DeviceProfile.DirectPlayProfiles {
@@ -175,7 +216,7 @@ func (h *playbackHandler) GetPlaybackInfo(c echo.Context) error {
 	sess := middleware.JellyfinSession(c)
 	deviceID, clientName, deviceName := resolveClientDeviceInfo(meta, sess)
 
-	pbResp, err := h.deps.MediaService.GetPlaybackInfo(ctx, user, services.PlaybackRequest{
+	pbResp, err := h.deps.MediaService.GetPlaybackInfo(ctx, reqUser, services.PlaybackRequest{
 		ItemID:              item.ID,
 		PlaybackSeconds:     startTicks / 10_000_000,
 		DirectPlay:          directPlayPtr,
@@ -199,7 +240,7 @@ func (h *playbackHandler) GetPlaybackInfo(c echo.Context) error {
 		playSessionID = domain.NewUUID()
 	}
 
-	ms := buildMediaSourceInfo(*item, user, token, playSessionID)
+	ms := buildMediaSourceInfo(*item, reqUser, token, playSessionID)
 	if pbResp.PlayMethod != "" && pbResp.PlayMethod != "DirectPlay" {
 		ms.SupportsDirectPlay = false
 		ms.SupportsDirectStream = false
@@ -249,13 +290,23 @@ func (h *playbackHandler) GetMasterPlaylist(c echo.Context) error {
 
 	var playlist string
 	if playSessionID != "" {
-		resolvedID := h.resolveSessionID(playSessionID)
-		playlist, err = h.deps.MediaService.GetMasterPlaylist(resolvedID, buildTemplate(resolvedID))
-		if err != nil {
-			if !errors.Is(err, domain.ErrSessionNotFound) {
-				return handleServiceError(c, err)
+		candID := playSessionID
+		if entry, ok := h.getAlias(playSessionID); ok {
+			candID = entry.sessionID
+		}
+		accErr := h.deps.MediaService.CheckSessionAccess(candID, user, item.ID)
+		if accErr == nil {
+			playlist, err = h.deps.MediaService.GetMasterPlaylist(candID, buildTemplate(candID))
+			if err != nil {
+				if !errors.Is(err, domain.ErrSessionNotFound) {
+					return handleServiceError(c, err)
+				}
+				h.deleteSessionAlias(playSessionID)
 			}
+		} else if errors.Is(accErr, domain.ErrSessionNotFound) || errors.Is(accErr, domain.ErrNotFound) {
 			h.deleteSessionAlias(playSessionID)
+		} else {
+			return handleServiceError(c, accErr)
 		}
 	}
 
@@ -302,7 +353,7 @@ func (h *playbackHandler) GetMasterPlaylist(c echo.Context) error {
 		}
 
 		if playSessionID != "" {
-			h.setSessionAlias(playSessionID, pbResp.SessionID)
+			h.setSessionAlias(user.ID, item.ID, playSessionID, pbResp.SessionID)
 		}
 		playlist, err = h.deps.MediaService.GetMasterPlaylist(pbResp.SessionID, buildTemplate(pbResp.SessionID))
 		if err != nil {
@@ -319,14 +370,35 @@ func (h *playbackHandler) GetMasterPlaylist(c echo.Context) error {
 }
 
 func (h *playbackHandler) GetHLSSegment(c echo.Context) error {
-	if h.deps.MediaService == nil {
+	user := middleware.JellyfinUser(c)
+	if user == nil {
+		return jellyfinError(c, http.StatusUnauthorized, "unauthorized")
+	}
+	if h.deps.LibraryService == nil || h.deps.MediaService == nil {
 		return jellyfinError(c, http.StatusInternalServerError, "media service unavailable")
 	}
 
-	playlistID := h.resolveSessionID(strings.TrimSpace(c.Param("playlistId")))
+	itemUUID := domain.NormalizeUUID(c.Param("itemId"))
+	if itemUUID == "" {
+		return jellyfinError(c, http.StatusBadRequest, "invalid item id")
+	}
+	item, err := h.deps.LibraryService.GetItemByUUID(c.Request().Context(), user, itemUUID)
+	if err != nil {
+		return handleServiceError(c, err)
+	}
+
+	rawPlaylistID := strings.TrimSpace(c.Param("playlistId"))
 	segParam := strings.TrimSpace(c.Param("segment"))
-	if playlistID == "" || segParam == "" {
+	if rawPlaylistID == "" || segParam == "" {
 		return jellyfinError(c, http.StatusBadRequest, "invalid segment request")
+	}
+
+	playlistID := rawPlaylistID
+	if entry, ok := h.getAlias(rawPlaylistID); ok {
+		playlistID = entry.sessionID
+	}
+	if err := h.deps.MediaService.CheckSessionAccess(playlistID, user, item.ID); err != nil {
+		return handleServiceError(c, err)
 	}
 
 	segStr := strings.ToLower(segParam)
@@ -468,13 +540,16 @@ func (h *playbackHandler) DeleteActiveEncodings(c echo.Context) error {
 		playSessionID = strings.TrimSpace(c.QueryParam("playSessionId"))
 	}
 	if playSessionID != "" {
-		resolvedID := h.resolveSessionID(playSessionID)
-		_ = h.deps.MediaService.StopSession(resolvedID)
-		if resolvedID != playSessionID {
-			_ = h.deps.MediaService.StopSession(playSessionID)
+		resolvedID := playSessionID
+		if entry, ok := h.getAlias(playSessionID); ok {
+			resolvedID = entry.sessionID
 		}
-		h.deleteSessionAlias(playSessionID)
-		h.deleteSessionAlias(resolvedID)
+		if err := h.deps.MediaService.StopUserSession(resolvedID, user); err != nil {
+			if !errors.Is(err, domain.ErrSessionNotFound) {
+				return handleServiceError(c, err)
+			}
+		}
+		h.deleteUserAliasAndValue(user.ID, user.IsAdmin(), playSessionID, resolvedID)
 		return c.NoContent(http.StatusNoContent)
 	}
 

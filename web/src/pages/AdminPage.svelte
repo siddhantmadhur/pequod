@@ -55,6 +55,14 @@
   // Streaming sessions
   let streamingSessions = [];
 
+  function formatUserLibraries(u) {
+    if (u.permissions?.all_libraries) return 'All';
+    if (!Array.isArray(u.library_ids) || u.library_ids.length === 0) return 'None';
+    return u.library_ids
+      .map((id) => libraries.find((l) => l.id === id)?.name || `#${id}`)
+      .join(', ');
+  }
+
   function flashOk(msg) {
     okMsg = msg;
     errMsg = '';
@@ -473,7 +481,7 @@
                 Transcode: {u.permissions?.allow_transcoding ? 'Yes' : 'No'} |
                 Download: {u.permissions?.allow_download ? 'Yes' : 'No'} |
                 Max: {formatBitrate(u.permissions?.max_bitrate)} |
-                Libs: {u.permissions?.all_libraries ? 'All' : 'Restricted'}
+                Libs: {formatUserLibraries(u)}
               </td>
               <td>{formatDate(u.last_login_at)}</td>
               <td class="row">
@@ -780,7 +788,11 @@
       <button type="button" disabled={activityOffset === 0} on:click={() => changeActivityPage(-activityLimit)}>
         Previous
       </button>
-      <span class="muted">Showing {activityOffset + 1}–{Math.min(activityOffset + activityLimit, activityTotal)} of {activityTotal}</span>
+      <span class="muted">
+        {activityTotal === 0
+          ? 'Showing 0 of 0'
+          : `Showing ${activityOffset + 1}–${Math.min(activityOffset + activityLimit, activityTotal)} of ${activityTotal}`}
+      </span>
       <button type="button" disabled={activityOffset + activityLimit >= activityTotal} on:click={() => changeActivityPage(activityLimit)}>
         Next
       </button>

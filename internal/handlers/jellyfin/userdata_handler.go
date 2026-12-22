@@ -14,6 +14,8 @@ import (
 	"github.com/siddhantmadhur/pequod/internal/middleware"
 )
 
+const playbackTrackingTTL = 6 * time.Hour
+
 type trackedPlayback struct {
 	historyID int64
 	startedAt time.Time
@@ -22,13 +24,15 @@ type trackedPlayback struct {
 
 type userDataHandler struct {
 	deps      HandlerDeps
+	playH     *playbackHandler
 	mu        sync.Mutex
 	playbacks map[string]trackedPlayback
 }
 
-func newUserDataHandler(deps HandlerDeps) *userDataHandler {
+func newUserDataHandler(deps HandlerDeps, playH *playbackHandler) *userDataHandler {
 	return &userDataHandler{
 		deps:      deps,
+		playH:     playH,
 		playbacks: make(map[string]trackedPlayback),
 	}
 }
@@ -40,6 +44,31 @@ type playbackReportRequest struct {
 	PlayMethod    string `json:"PlayMethod"`
 	PositionTicks int64  `json:"PositionTicks"`
 	IsPaused      bool   `json:"IsPaused"`
+}
+
+func (h *userDataHandler) trackPlayback(key string, entry trackedPlayback) {
+	now := time.Now().UTC()
+	h.mu.Lock()
+	for k, v := range h.playbacks {
+		if now.Sub(v.startedAt) > playbackTrackingTTL {
+			delete(h.playbacks, k)
+		}
+	}
+	if len(h.playbacks) >= 4096 {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range h.playbacks {
+			if oldestKey == "" || v.startedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.startedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(h.playbacks, oldestKey)
+		}
+	}
+	h.playbacks[key] = entry
+	h.mu.Unlock()
 }
 
 func (h *userDataHandler) ReportPlaybackStart(c echo.Context) error {
@@ -81,13 +110,11 @@ func (h *userDataHandler) ReportPlaybackStart(c echo.Context) error {
 		}
 		if histID, histErr := h.deps.ActivityService.StartPlayback(ctx, user.ID, item.ID, clientName, deviceName, playMethod); histErr == nil && histID > 0 {
 			key := playbackTrackKey(user.ID, itemUUID, req.PlaySessionId)
-			h.mu.Lock()
-			h.playbacks[key] = trackedPlayback{
+			h.trackPlayback(key, trackedPlayback{
 				historyID: histID,
 				startedAt: time.Now().UTC(),
 				userID:    user.ID,
-			}
-			h.mu.Unlock()
+			})
 		}
 		h.deps.ActivityService.Log(ctx, &user.ID, "jellyfin.playback_start", &item.ID, fmt.Sprintf("%s started playing %q", user.Username, item.Title), "info", "")
 	}
@@ -147,12 +174,14 @@ func (h *userDataHandler) ReportPlaybackStopped(c echo.Context) error {
 		return jellyfinError(c, http.StatusBadRequest, "ItemId is required")
 	}
 
+	var itemID int64
 	ctx := c.Request().Context()
 	if h.deps.LibraryService != nil {
 		item, err := h.deps.LibraryService.GetItemByUUID(ctx, user, itemUUID)
 		if err != nil {
 			return handleServiceError(c, err)
 		}
+		itemID = item.ID
 
 		if req.PositionTicks >= 0 {
 			_, _ = h.deps.LibraryService.UpdateProgress(ctx, user, item.ID, req.PositionTicks)
@@ -180,7 +209,11 @@ func (h *userDataHandler) ReportPlaybackStopped(c echo.Context) error {
 	}
 
 	if req.PlaySessionId != "" && h.deps.MediaService != nil {
-		_ = h.deps.MediaService.StopSession(req.PlaySessionId)
+		resolvedID := req.PlaySessionId
+		if h.playH != nil {
+			resolvedID = h.playH.resolveAndDeleteUserAlias(user.ID, itemID, req.PlaySessionId)
+		}
+		_ = h.deps.MediaService.StopUserSession(resolvedID, user)
 	}
 
 	return c.NoContent(http.StatusNoContent)

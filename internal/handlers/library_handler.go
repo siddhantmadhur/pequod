@@ -402,7 +402,7 @@ func (h *LibraryHandler) GetCollection(c echo.Context) error {
 	if err != nil {
 		return HandleError(c, err)
 	}
-	col, items, err := h.libraryService.GetCollection(c.Request().Context(), id)
+	col, items, err := h.libraryService.GetCollection(c.Request().Context(), middleware.CurrentUser(c), id)
 	if err != nil {
 		return HandleError(c, err)
 	}
@@ -420,7 +420,7 @@ func (h *LibraryHandler) DeleteCollection(c echo.Context) error {
 	if err != nil {
 		return HandleError(c, err)
 	}
-	if err := h.libraryService.DeleteCollection(c.Request().Context(), id); err != nil {
+	if err := h.libraryService.DeleteCollection(c.Request().Context(), middleware.CurrentUser(c), id); err != nil {
 		return HandleError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
@@ -439,7 +439,7 @@ func (h *LibraryHandler) AddCollectionItems(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return HandleError(c, domain.ErrInvalidInput)
 	}
-	if err := h.libraryService.AddCollectionItems(c.Request().Context(), id, req.ItemIDs); err != nil {
+	if err := h.libraryService.AddCollectionItems(c.Request().Context(), middleware.CurrentUser(c), id, req.ItemIDs); err != nil {
 		return HandleError(c, err)
 	}
 	return c.JSON(http.StatusOK, map[string]string{
@@ -456,7 +456,7 @@ func (h *LibraryHandler) RemoveCollectionItems(c echo.Context) error {
 	if err != nil {
 		return HandleError(c, err)
 	}
-	if err := h.libraryService.RemoveCollectionItems(c.Request().Context(), id, itemIDs); err != nil {
+	if err := h.libraryService.RemoveCollectionItems(c.Request().Context(), middleware.CurrentUser(c), id, itemIDs); err != nil {
 		return HandleError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)

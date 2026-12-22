@@ -308,15 +308,29 @@ func (h *UserHandler) GetMyHistory(c echo.Context) error {
 	})
 }
 
+type AdminUserResponse struct {
+	domain.User
+	LibraryIDs []int64 `json:"library_ids"`
+}
+
 func (h *UserHandler) ListUsers(c echo.Context) error {
-	users, err := h.userService.ListUsers(c.Request().Context())
+	ctx := c.Request().Context()
+	users, err := h.userService.ListUsers(ctx)
 	if err != nil {
 		return HandleError(c, err)
 	}
-	if users == nil {
-		users = []domain.User{}
+	res := make([]AdminUserResponse, 0, len(users))
+	for _, u := range users {
+		libIDs, err := h.userService.GetLibraryAccess(ctx, u.ID)
+		if err != nil || libIDs == nil {
+			libIDs = []int64{}
+		}
+		res = append(res, AdminUserResponse{
+			User:       u,
+			LibraryIDs: libIDs,
+		})
 	}
-	return c.JSON(http.StatusOK, users)
+	return c.JSON(http.StatusOK, res)
 }
 
 type AdminCreateUserRequest struct {

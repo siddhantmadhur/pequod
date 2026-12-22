@@ -32,10 +32,11 @@ type TranscodeOptions struct {
 	MaxHeight           int
 	VideoCodec          string
 	AudioCodec          string
-	AudioStreamIndex    *int
-	SubtitleBurnInIndex *int
-	SubtitleBurnInCodec string
-	SubtitleBurnInPath  string
+	AudioStreamIndex       *int
+	SubtitleBurnInIndex    *int
+	SubtitleBurnInSubIndex *int
+	SubtitleBurnInCodec    string
+	SubtitleBurnInPath     string
 	HWAccel             string // "none" | "vaapi" | "nvenc" | "qsv" | "videotoolbox"
 	HWDevice            string
 	Preset              string
@@ -244,7 +245,13 @@ func (f *FfmpegSession) BuildArgs(hwAccel string) []string {
 			if opts.SubtitleBurnInPath != "" {
 				vfParts = append(vfParts, "subtitles="+escapeFFmpegFilterPath(opts.SubtitleBurnInPath))
 			} else if opts.SubtitleBurnInIndex != nil {
-				vfParts = append(vfParts, fmt.Sprintf("subtitles=%s:si=%d", escapeFFmpegFilterPath(currentPath), *opts.SubtitleBurnInIndex))
+				subIdx := 0
+				if opts.SubtitleBurnInSubIndex != nil {
+					subIdx = *opts.SubtitleBurnInSubIndex
+				} else {
+					subIdx = resolveSubtitleStreamOrdinal(currentPath, *opts.SubtitleBurnInIndex)
+				}
+				vfParts = append(vfParts, fmt.Sprintf("subtitles=%s:si=%d", escapeFFmpegFilterPath(currentPath), subIdx))
 			}
 		}
 		useVAAPIScale := hw == "vaapi" && !needsSWFilter
@@ -349,11 +356,12 @@ func buildScaleFilter(maxWidth, maxHeight int, isVAAPI bool) string {
 }
 
 func escapeFFmpegFilterPath(p string) string {
-	// Level 1: filter option value escaping (\, :, ')
+	// Level 1: filter option value escaping (\, :, ', =)
 	r1 := strings.NewReplacer(
 		`\`, `\\`,
 		`:`, `\:`,
 		`'`, `\'`,
+		`=`, `\=`,
 	)
 	s1 := r1.Replace(p)
 
@@ -367,6 +375,26 @@ func escapeFFmpegFilterPath(p string) string {
 		`;`, `\;`,
 	)
 	return r2.Replace(s1)
+}
+
+func resolveSubtitleStreamOrdinal(path string, containerIndex int) int {
+	if strings.TrimSpace(path) == "" {
+		return 0
+	}
+	resp, err := FFprobe(path)
+	if err != nil {
+		return 0
+	}
+	subOrdinal := 0
+	for _, st := range resp.Streams {
+		if strings.EqualFold(st.CodecType, "subtitle") {
+			if st.Index == containerIndex {
+				return subOrdinal
+			}
+			subOrdinal++
+		}
+	}
+	return 0
 }
 
 func isHEVCCodec(codec string) bool {
@@ -419,14 +447,14 @@ func (f *FfmpegSession) Start() {
 	}
 	firstSeg := f.CurrentPlaybackSecond / int64(segDur)
 	f.LastAccessAt = time.Now().UTC()
-	f.lock.Unlock()
-
 	if tp != "" {
 		if err := os.MkdirAll(tp, 0755); err != nil {
+			f.lock.Unlock()
 			log.Printf("[ERROR]: failed to create transcode path %s: %v\n", tp, err)
 			return
 		}
 	}
+	f.lock.Unlock()
 
 	if playMethod == PlayMethodRemux || strings.EqualFold(hwAccel, "none") {
 		_, _, _ = f.launchProcess("none")
@@ -666,7 +694,7 @@ func (f *FfmpegSession) SkipTo(segmentNo int64) error {
 	}
 	f.lock.Unlock()
 
-	if lastSeg+5 > int(segmentNo) {
+	if int(segmentNo) >= lastSeg && lastSeg+5 > int(segmentNo) {
 		if f.WaitForSegment(segmentNo, 5*time.Second) {
 			return nil
 		}

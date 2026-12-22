@@ -105,7 +105,7 @@ func (h *collectionsHandler) mutateCollectionItems(c echo.Context, add bool) err
 	}
 
 	ctx := c.Request().Context()
-	col, _, err := h.deps.LibraryService.GetCollectionByUUID(ctx, colUUID)
+	col, _, err := h.deps.LibraryService.GetCollectionByUUID(ctx, user, colUUID)
 	if err != nil {
 		return handleServiceError(c, err)
 	}
@@ -117,9 +117,9 @@ func (h *collectionsHandler) mutateCollectionItems(c echo.Context, add bool) err
 	}
 
 	if add {
-		err = h.deps.LibraryService.AddCollectionItems(ctx, col.ID, itemIDs)
+		err = h.deps.LibraryService.AddCollectionItems(ctx, user, col.ID, itemIDs)
 	} else {
-		err = h.deps.LibraryService.RemoveCollectionItems(ctx, col.ID, itemIDs)
+		err = h.deps.LibraryService.RemoveCollectionItems(ctx, user, col.ID, itemIDs)
 	}
 	if err != nil {
 		return handleServiceError(c, err)
